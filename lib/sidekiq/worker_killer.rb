@@ -88,6 +88,7 @@ class Sidekiq::WorkerKiller
   end
 
   def request_shutdown
+    ::Process.kill('TSTP', ::Process.pid)
     # In another thread to allow underlying job to finish
     Thread.new do
       # Only if another thread is not already
@@ -106,7 +107,22 @@ class Sidekiq::WorkerKiller
     wait_job_finish_in_grace_time
 
     warn "stopping #{identity}"
-    sidekiq_process.stop!
+    tries = 0
+    loop do
+      process = sidekiq_process
+      if process
+        process.stop!
+        break
+      elsif tries >= @shutdown_wait
+        warn "could not find worker with identity #{identity} within #{tries} seconds, falling back to sigterm"
+        ::Process.kill('SIGTERM', ::Process.pid)
+        break
+      else
+        tries += 1
+        warn "could not find worker with identity #{identity}, retrying..."
+        sleep 1
+      end
+    end
 
     warn "waiting #{@shutdown_wait} seconds before sending " \
           "#{@kill_signal} to #{identity}"
@@ -128,7 +144,13 @@ class Sidekiq::WorkerKiller
   end
 
   def jobs_finished?
-    sidekiq_process.stopping? && sidekiq_process["busy"] == 0
+    process = sidekiq_process
+    if process.nil?
+      warn "could not find worker with identity #{identity}, assuming jobs not finished"
+      return false
+    end
+
+    process.stopping? && process["busy"] == 0
   end
 
   def current_rss
@@ -138,7 +160,7 @@ class Sidekiq::WorkerKiller
   def sidekiq_process
     Sidekiq::ProcessSet.new.find do |process|
       process["identity"] == identity
-    end || raise("No sidekiq worker with identity #{identity} found")
+    end
   end
 
   def identity
